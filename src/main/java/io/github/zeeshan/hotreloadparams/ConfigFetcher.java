@@ -10,8 +10,10 @@ import edu.umd.cs.findbugs.annotations.CheckForNull;
 import edu.umd.cs.findbugs.annotations.NonNull;
 import hudson.Util;
 import hudson.model.Item;
-import hudson.security.ACL;
+import hudson.model.Queue;
+import hudson.model.queue.Tasks;
 import jenkins.model.Jenkins;
+import org.springframework.security.core.Authentication;
 import org.eclipse.jgit.api.Git;
 import org.eclipse.jgit.api.errors.GitAPIException;
 import org.eclipse.jgit.lib.Constants;
@@ -122,7 +124,8 @@ public class ConfigFetcher {
             return null;
         }
 
-        String cacheKey = repoUrl + "|" + ref + "|" + paramFilePath;
+        org.eclipse.jgit.transport.CredentialsProvider gitCredentials = resolveCredentials();
+        String cacheKey = repoUrl + "|" + ref + "|" + paramFilePath + "|" + cacheIdentity(gitCredentials);
         String cached = CACHE.getIfPresent(cacheKey);
         if (cached != null) {
             LOGGER.log(Level.FINE, "Cache hit for {0}", cacheKey);
@@ -130,7 +133,7 @@ public class ConfigFetcher {
         }
 
         try {
-            String content = doFetch(ref);
+            String content = doFetch(ref, gitCredentials);
             if (content != null) {
                 CACHE.put(cacheKey, content);
             }
@@ -142,12 +145,27 @@ public class ConfigFetcher {
     }
 
     /**
+     * The part of the cache key that says who fetched the content. Content fetched with
+     * credentials is only served again to a lookup that resolved the same credentials, in the
+     * same item context and as the same authentication; otherwise a job whose own lookup is
+     * denied (e.g. one that runs as a less privileged user via Authorize Project) could read
+     * what another job fetched with credentials it may not use. Content fetched anonymously
+     * was readable without credentials and can be shared.
+     */
+    private String cacheIdentity(@CheckForNull org.eclipse.jgit.transport.CredentialsProvider gitCredentials) {
+        if (gitCredentials == null) {
+            return "anonymous";
+        }
+        return credentialsId + "@" + (context != null ? context.getFullName() : "") + "#"
+                + lookupAuthentication(context).getName();
+    }
+
+    /**
      * Resolve {@code ref} against the remote (branches first, then tags), shallow-fetch that
      * single ref into a temporary bare repository and read {@link #paramFilePath} from it.
      */
-    private String doFetch(String ref) throws IOException, GitAPIException {
-        org.eclipse.jgit.transport.CredentialsProvider gitCredentials = resolveCredentials();
-
+    private String doFetch(String ref, @CheckForNull org.eclipse.jgit.transport.CredentialsProvider gitCredentials)
+            throws IOException, GitAPIException {
         String fullRef = resolveRemoteRef(ref, gitCredentials);
         if (fullRef == null) {
             LOGGER.log(Level.FINE, "Ref {0} not found in {1}", new Object[]{ref, repoUrl});
@@ -217,10 +235,11 @@ public class ConfigFetcher {
     /**
      * Resolve the configured Jenkins credentials (if any) to a JGit credentials provider.
      * Credentials are looked up in the scope of {@link #context} so that folder-scoped
-     * credentials visible to the job can be used.
+     * credentials visible to the job can be used, and as {@link #lookupAuthentication(Item)}
+     * so that the lookup never sees more than the job itself is allowed to use.
      */
     @CheckForNull
-    private org.eclipse.jgit.transport.CredentialsProvider resolveCredentials() {
+    org.eclipse.jgit.transport.CredentialsProvider resolveCredentials() {
         if (credentialsId == null || credentialsId.isEmpty()) {
             return null;
         }
@@ -232,7 +251,7 @@ public class ConfigFetcher {
                 CredentialsProvider.lookupCredentialsInItem(
                         StandardUsernamePasswordCredentials.class,
                         context,
-                        ACL.SYSTEM2,
+                        lookupAuthentication(context),
                         URIRequirementBuilder.fromUri(repoUrl).build()),
                 CredentialsMatchers.withId(credentialsId));
 
@@ -247,10 +266,37 @@ public class ConfigFetcher {
     }
 
     /**
+     * The identity credentials are looked up as.
+     * <p>
+     * The lookup is triggered from the UI by a user with {@link Item#BUILD}, on behalf of a build
+     * of {@code context} that would use the same credentials. It is therefore scoped to the
+     * authentication that builds of the job run as ({@link Tasks#getAuthenticationOf2}), which is
+     * what the credentials plugin recommends for an item-scoped lookup: when a
+     * {@code QueueItemAuthenticator} (e.g. Authorize Project) is configured, the lookup sees exactly
+     * the credentials the job's builds may use and nothing else. Without one, builds run as
+     * {@code SYSTEM} and so does the lookup, which matches what the job's own SCM checkout can use.
+     * <p>
+     * With no item context (system scope) the lookup is done as the current user.
+     */
+    @NonNull
+    static Authentication lookupAuthentication(@CheckForNull Item context) {
+        if (context instanceof Queue.Task) {
+            return Tasks.getAuthenticationOf2((Queue.Task) context);
+        }
+        return Jenkins.getAuthentication2();
+    }
+
+    /**
      * Clears the fetch cache (used by the admin endpoint and by tests).
      */
     public static void clearCache() {
         CACHE.invalidateAll();
+    }
+
+    /** Number of cached entries (for tests). */
+    static long cacheSize() {
+        CACHE.cleanUp();
+        return CACHE.estimatedSize();
     }
 
     public static final class FetchResult {

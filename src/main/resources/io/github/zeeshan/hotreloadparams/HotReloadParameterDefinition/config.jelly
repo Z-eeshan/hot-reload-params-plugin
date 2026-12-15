@@ -1,5 +1,5 @@
 <?jelly escape-by-default='true'?>
-<j:jelly xmlns:j="jelly:core" xmlns:f="/lib/form">
+<j:jelly xmlns:j="jelly:core" xmlns:f="/lib/form" xmlns:c="/lib/credentials">
 
   <!--
     config.jelly – Displayed in the job configuration page under "This project is parameterized"
@@ -11,7 +11,7 @@
   </f:entry>
 
   <f:entry title="${%credentialsId.title}" field="credentialsId" description="${%credentialsId.description}">
-    <f:textbox/>
+    <c:select/>
   </f:entry>
 
   <f:entry title="${%paramFilePath.title}" field="paramFilePath" description="${%paramFilePath.description}">
