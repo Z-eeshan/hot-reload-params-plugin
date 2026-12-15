@@ -6,6 +6,9 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.cloudbees.plugins.credentials.CredentialsScope;
+import com.cloudbees.plugins.credentials.SystemCredentialsProvider;
+import com.cloudbees.plugins.credentials.impl.UsernamePasswordCredentialsImpl;
 import hudson.model.BooleanParameterValue;
 import hudson.model.FreeStyleBuild;
 import hudson.model.FreeStyleProject;
@@ -14,6 +17,7 @@ import hudson.model.ParametersAction;
 import hudson.model.ParametersDefinitionProperty;
 import hudson.model.Queue;
 import hudson.model.StringParameterDefinition;
+import hudson.model.User;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
@@ -21,12 +25,14 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import jenkins.model.Jenkins;
+import jenkins.security.QueueItemAuthenticatorConfiguration;
 import net.sf.json.JSONArray;
 import net.sf.json.JSONObject;
 import org.eclipse.jgit.api.Git;
 import org.htmlunit.HttpMethod;
 import org.htmlunit.Page;
 import org.htmlunit.WebRequest;
+import org.htmlunit.html.HtmlPage;
 import org.htmlunit.util.NameValuePair;
 import org.jenkinsci.plugins.workflow.cps.CpsFlowDefinition;
 import org.jenkinsci.plugins.workflow.job.WorkflowJob;
@@ -37,6 +43,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.jvnet.hudson.test.CaptureEnvironmentBuilder;
 import org.jvnet.hudson.test.JenkinsRule;
 import org.jvnet.hudson.test.MockAuthorizationStrategy;
+import org.jvnet.hudson.test.MockQueueItemAuthenticator;
 import org.jvnet.hudson.test.junit.jupiter.WithJenkins;
 
 @WithJenkins
@@ -322,6 +329,108 @@ class HotReloadParameterDefinitionTest {
         j.assertBuildStatusSuccess(r);
         j.assertLogContains("env mybool=true DEPLOY_ENV=dev", r);
         j.assertLogContains("params mybool=true", r);
+    }
+
+    // ── Credentials ────────────────────────────────────────────────────────
+
+    private static void addSystemCredentials() throws Exception {
+        SystemCredentialsProvider.getInstance().getCredentials().add(new UsernamePasswordCredentialsImpl(
+                CredentialsScope.GLOBAL, "git-creds", "git", "user", "s3cr3t-value"));
+        SystemCredentialsProvider.getInstance().save();
+    }
+
+    @Test
+    void credentialsResolveAsTheJobsAuthentication(JenkinsRule j) throws Exception {
+        addSystemCredentials();
+        FreeStyleProject p = createFreeStyleJob(j, "p");
+        ConfigFetcher fetcher = new ConfigFetcher(repoUrl, "git-creds", FILE, "master", p);
+
+        // No QueueItemAuthenticator: builds of the job run as SYSTEM and may use system credentials.
+        assertNotNull(fetcher.resolveCredentials());
+        assertNull(new ConfigFetcher(repoUrl, "no-such-id", FILE, "master", p).resolveCredentials());
+    }
+
+    @Test
+    void credentialsLookupHonoursQueueItemAuthenticator(JenkinsRule j) throws Exception {
+        addSystemCredentials();
+        j.jenkins.setSecurityRealm(j.createDummySecurityRealm());
+        j.jenkins.setAuthorizationStrategy(new MockAuthorizationStrategy()
+                .grant(Jenkins.READ, Item.READ, Item.BUILD).everywhere().to("alice"));
+        FreeStyleProject p = createFreeStyleJob(j, "p");
+        QueueItemAuthenticatorConfiguration.get().getAuthenticators().add(
+                new MockQueueItemAuthenticator().authenticate("p", User.getById("alice", true).impersonate2()));
+
+        // Builds of "p" run as alice, who cannot use system credentials, so neither can the lookup.
+        assertNull(new ConfigFetcher(repoUrl, "git-creds", FILE, "master", p).resolveCredentials());
+    }
+
+    @Test
+    void cachedContentIsNotSharedWithJobsThatCannotUseTheCredentials(JenkinsRule j) throws Exception {
+        addSystemCredentials();
+        j.jenkins.setSecurityRealm(j.createDummySecurityRealm());
+        j.jenkins.setAuthorizationStrategy(new MockAuthorizationStrategy()
+                .grant(Jenkins.READ, Item.READ, Item.BUILD).everywhere().to("alice"));
+        FreeStyleProject trusted = createFreeStyleJob(j, "trusted");
+        FreeStyleProject restricted = createFreeStyleJob(j, "restricted");
+        QueueItemAuthenticatorConfiguration.get().getAuthenticators().add(
+                new MockQueueItemAuthenticator().authenticate("restricted", User.getById("alice", true).impersonate2()));
+
+        ConfigFetcher.FetchResult viaCredentials =
+                new ConfigFetcher(repoUrl, "git-creds", FILE, "master", trusted).fetch("feature");
+        assertNotNull(viaCredentials);
+        assertEquals(1, ConfigFetcher.cacheSize());
+
+        // The restricted job cannot resolve the credentials. Its (anonymous) fetch must not be
+        // answered from the entry the trusted job cached with credentials.
+        new ConfigFetcher(repoUrl, "git-creds", FILE, "master", restricted).fetch("feature");
+        assertEquals(2, ConfigFetcher.cacheSize(), "anonymous fetch must use its own cache entry");
+    }
+
+    private static JSONArray fillCredentials(JenkinsRule j, JenkinsRule.WebClient wc, String job) throws Exception {
+        Page page = wc.getPage(post(j, wc, "job/" + job + "/" + ENDPOINT + "fillCredentialsIdItems",
+                List.of(new NameValuePair("repoUrl", "https://git.example.com/repo.git"),
+                        new NameValuePair("credentialsId", ""))));
+        assertEquals(200, page.getWebResponse().getStatusCode());
+        return JSONObject.fromObject(page.getWebResponse().getContentAsString()).getJSONArray("values");
+    }
+
+    private static boolean containsValue(JSONArray values, String value) {
+        for (int i = 0; i < values.size(); i++) {
+            if (value.equals(values.getJSONObject(i).getString("value"))) return true;
+        }
+        return false;
+    }
+
+    @Test
+    void credentialsDropDownListsCredentialsOnlyToConfigurers(JenkinsRule j) throws Exception {
+        addSystemCredentials();
+        createFreeStyleJob(j, "p");
+        j.jenkins.setSecurityRealm(j.createDummySecurityRealm());
+        j.jenkins.setAuthorizationStrategy(new MockAuthorizationStrategy()
+                .grant(Jenkins.READ, Item.READ, Item.BUILD).everywhere().to("builder")
+                .grant(Jenkins.READ, Item.READ, Item.CONFIGURE, Item.EXTENDED_READ).everywhere().to("configurer"));
+
+        JSONArray forConfigurer = fillCredentials(j, j.createWebClient().login("configurer"), "p");
+        assertTrue(containsValue(forConfigurer, "git-creds"), forConfigurer.toString());
+
+        JSONArray forBuilder = fillCredentials(j, j.createWebClient().login("builder"), "p");
+        assertFalse(containsValue(forBuilder, "git-creds"), forBuilder.toString());
+    }
+
+    @Test
+    void configPageUsesCredentialsSelect(JenkinsRule j) throws Exception {
+        addSystemCredentials();
+        FreeStyleProject p = createFreeStyleJob(j, "p");
+        // HtmlUnit trips over a core sidebar bundle on the configure page; that is unrelated to this plugin.
+        JenkinsRule.WebClient wc = j.createWebClient();
+        wc.getOptions().setThrowExceptionOnScriptError(false);
+        HtmlPage page = wc.getPage(p, "configure");
+        assertTrue(page.getWebResponse().getContentAsString().contains("fillCredentialsIdItems"),
+                "credentials should be a fill-backed select");
+        j.submit(page.getFormByName("config"));
+        HotReloadParameterDefinition def = (HotReloadParameterDefinition)
+                p.getProperty(ParametersDefinitionProperty.class).getParameterDefinition(HotReloadParameterDefinition.PARAMETER_NAME);
+        assertEquals(repoUrl, def.getRepoUrl());
     }
 
     // ── Build page rendering ───────────────────────────────────────────────

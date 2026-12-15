@@ -22,11 +22,11 @@ The plugin resolves the trigger value to a Git ref in this order:
 2. The part after the last `/` (e.g. `v1.1.0` from `release/v1.1.0`)
 3. The configured `defaultBranch` (e.g. `master`)
 
-Fetched files are cached in memory for 60 seconds.
+Fetched files are cached in memory for 60 seconds. Content fetched with credentials is only reused by lookups that resolve the same credentials, for the same job and as the same identity.
 
 ### Git Credentials
 
-If the target Git repository is private, configure a **Username with password** credential in Jenkins and reference its ID in `credentialsId`. Credentials are resolved in the scope of the job, so folder-scoped credentials work.
+If the target Git repository is private, configure a **Username with password** credential in Jenkins and select it in the **Credentials** drop-down (or reference its ID in `credentialsId`). Credentials are resolved in the scope of the job, so folder-scoped credentials work, and as the identity builds of the job run as. If you use a `QueueItemAuthenticator` such as [Authorize Project](https://plugins.jenkins.io/authorize-project/), the plugin can only use the credentials that the job's builds may use.
 
 ## Usage
 
@@ -155,6 +155,7 @@ You can also configure the plugin through the Jenkins UI:
 ## Security
 
 - Both endpoints used by the Build page require **Build** permission on the job. The repository URL, credentials and file path are read from the job's own configuration; nothing about the repository is accepted from the browser.
+- Credentials are looked up as the authentication the job's builds run as (`Tasks.getAuthenticationOf2`), not as `SYSTEM` unconditionally. Without a `QueueItemAuthenticator`, builds run as `SYSTEM`, so the plugin can use the same credentials as the job's own SCM checkout. With Authorize Project configured, it is limited to what the job's run-as user may use. The credentials drop-down only lists credentials to users with **Configure** (Extended Read) or **Credentials/UseItem** on the job.
 - When a build is submitted, the plugin fetches the parameter file for the selected branch again on the server. A submitted parameter is accepted only if it is declared on the job (handled by Jenkins core as usual) or defined in that branch's `parameters {}` block, and it is typed according to that definition. Anything else is rejected with `400 Bad Request`.
 - Only parameter names taken from the branch's file are added to the build's SECURITY-170 allow-list, so they reach `params.*` and the build environment. Whoever can commit to the configured repository therefore controls which parameter names a job accepts, in the same way they already control the job's `Jenkinsfile`.
 

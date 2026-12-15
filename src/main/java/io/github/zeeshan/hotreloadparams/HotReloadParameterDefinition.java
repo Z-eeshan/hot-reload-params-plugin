@@ -1,5 +1,10 @@
 package io.github.zeeshan.hotreloadparams;
 
+import com.cloudbees.plugins.credentials.CredentialsMatchers;
+import com.cloudbees.plugins.credentials.CredentialsProvider;
+import com.cloudbees.plugins.credentials.common.StandardListBoxModel;
+import com.cloudbees.plugins.credentials.common.StandardUsernamePasswordCredentials;
+import com.cloudbees.plugins.credentials.domains.URIRequirementBuilder;
 import edu.umd.cs.findbugs.annotations.CheckForNull;
 import edu.umd.cs.findbugs.annotations.NonNull;
 import hudson.Extension;
@@ -15,6 +20,8 @@ import hudson.model.ParametersDefinitionProperty;
 import hudson.model.PasswordParameterValue;
 import hudson.model.StringParameterValue;
 import hudson.model.TextParameterValue;
+import hudson.util.FormValidation;
+import hudson.util.ListBoxModel;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
@@ -34,6 +41,7 @@ import jenkins.util.TimeDuration;
 import net.sf.json.JSONArray;
 import net.sf.json.JSONObject;
 import org.jenkinsci.Symbol;
+import org.kohsuke.stapler.AncestorInPath;
 import org.kohsuke.stapler.DataBoundConstructor;
 import org.kohsuke.stapler.DataBoundSetter;
 import org.kohsuke.stapler.QueryParameter;
@@ -41,6 +49,7 @@ import org.kohsuke.stapler.Stapler;
 import org.kohsuke.stapler.StaplerRequest2;
 import org.kohsuke.stapler.StaplerResponse2;
 import org.kohsuke.stapler.interceptor.RequirePOST;
+import org.kohsuke.stapler.verb.POST;
 
 /**
  * A lightweight Jenkins {@link ParameterDefinition} that acts as a "defaults
@@ -241,6 +250,53 @@ public class HotReloadParameterDefinition extends ParameterDefinition {
         @NonNull
         public String getDisplayName() {
             return "Hot Reload Parameters";
+        }
+
+        /**
+         * Populates the credentials drop-down on the job configuration page with the
+         * username/password credentials the job is allowed to use for {@code repoUrl}.
+         * Users who cannot configure the job (or use its credentials) only see the current value.
+         */
+        @POST
+        public ListBoxModel doFillCredentialsIdItems(@AncestorInPath Item item,
+                                                     @QueryParameter String repoUrl,
+                                                     @QueryParameter String credentialsId) {
+            StandardListBoxModel result = new StandardListBoxModel();
+            if (!canListCredentials(item)) {
+                return result.includeCurrentValue(credentialsId);
+            }
+            return result
+                    .includeEmptyValue()
+                    .includeMatchingAs(ConfigFetcher.lookupAuthentication(item), item,
+                            StandardUsernamePasswordCredentials.class,
+                            URIRequirementBuilder.fromUri(repoUrl).build(),
+                            CredentialsMatchers.always())
+                    .includeCurrentValue(credentialsId);
+        }
+
+        /**
+         * Warns when the selected credentials are not (or no longer) available to the job.
+         */
+        @POST
+        public FormValidation doCheckCredentialsId(@AncestorInPath Item item,
+                                                   @QueryParameter String repoUrl,
+                                                   @QueryParameter String value) {
+            if (!canListCredentials(item) || value == null || value.isEmpty()) {
+                return FormValidation.ok();
+            }
+            if (CredentialsProvider.listCredentialsInItem(StandardUsernamePasswordCredentials.class, item,
+                    ConfigFetcher.lookupAuthentication(item), URIRequirementBuilder.fromUri(repoUrl).build(),
+                    CredentialsMatchers.withId(value)).isEmpty()) {
+                return FormValidation.warning("Cannot find these credentials in the scope of this job");
+            }
+            return FormValidation.ok();
+        }
+
+        private static boolean canListCredentials(@CheckForNull Item item) {
+            if (item == null) {
+                return Jenkins.get().hasPermission(Jenkins.ADMINISTER);
+            }
+            return item.hasPermission(Item.EXTENDED_READ) || item.hasPermission(CredentialsProvider.USE_ITEM);
         }
 
         /** Everything the endpoints need to know about the job they act on. */
